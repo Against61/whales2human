@@ -2,6 +2,20 @@
 
 Run from the root of a clone with **Python 3.11 or newer**. We used Python 3.12.4. Keep source material outside the checkout. The commands below use the original researchers' files or small summaries of our own decisions. The [source ledger](../SOURCES.md) identifies which is which.
 
+## Male slow clicks and Weber's law
+
+[Results](../theories/current/slow-click-weber.md) · [Phase-1 plan](slow-click-weber-plan.md) · [Coverage addendum](slow-click-weber-coverage-addendum.md) · [Phase-2 plan](slow-click-weber-phase2-plan.md) · [Checks](slow-click-weber-checks.md).
+Requires Python 3.11+ with `numpy` and `scipy` (and `ffmpeg` only if re-extracting raw audio outside the checkout). The committed track and click TSVs (`slow-click-weber-{tracks,clicks}.tsv` and `slow-click-weber-phase2-{tracks,clicks}.tsv`) reproduce all Phase-1 and Phase-2 scores, blind verification, and TSV diagnostics directly without downloading audio:
+
+```sh
+python3 -I experiments/slow_click_weber.py --score --tracks experiments/slow-click-weber-tracks.tsv --clicks experiments/slow-click-weber-clicks.tsv
+python3 -I experiments/slow_click_weber_phase2.py --score --tracks experiments/slow-click-weber-phase2-tracks.tsv --clicks experiments/slow-click-weber-phase2-clicks.tsv
+python3 -I experiments/slow_click_weber_check.py
+python3 -I experiments/slow_click_weber_diagnostics.py
+```
+
+Expect Phase 1 (`61` dates, `204` tracks, `10,185` clicks, `W = 7`) to report `INCONCLUSIVE_LOW_SUPPORT` / `UNDERPOWERED_SECOND_OCEAN` (`1` AEON slow date `6.83%`, `0` S09 slow dates; hunting calibration `1.34%` on `22` AEON dates and `1.95%` on `6` S09 dates). Expect Phase 2 (`46` strictly disjoint dates, `220` tracks, `10,197` clicks, `W = 3` LOO) to report `INCONCLUSIVE_LOW_SUPPORT` / `UNDERPOWERED_SECOND_OCEAN` with AEON `E_fixed = 14.84%` (`9` dates), `E_1beat = 11.26%` (`8` dates), `hunt_1beat = 1.95%` (`19` dates), `beta_cross = 1.711`, and S09 `E_1beat = 19.70%` (`3` dates), `hunt_1beat = 2.03%` (`4` dates). Expect `slow_click_weber_check.py` to confirm `0` overlaps across `107` dates and match every metric, and `slow_click_weber_diagnostics.py` to print exploratory pooled AEON `E_1beat = 15.08%` (`13` dates, `12/13 > 3%`, `0/13` in `1.4%–3.0%`). Raw audio manifests (`slow-click-weber-manifest.tsv`, `slow-click-weber-phase2-manifest.tsv`) pin all `107` external [AEON](../SOURCES.md#s-aeon-weber-aeon-4-channel-bottom-lander-archive) and [S09](../SOURCES.md#s09-whalesonic) files by byte size and SHA-256; pass `--audio-dir-p2 "$D2"` to `slow_click_weber_check.py` or `--audio-p1 "$D1" --audio-p2 "$D2"` to `slow_click_weber_diagnostics.py` when raw audio is stored locally outside Git.
+
 ## Click boundaries
 
 [Results](../theories/current/turns-boundaries.md) · [Plan and amendments](turns-boundaries-plan.md).

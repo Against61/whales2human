@@ -6,6 +6,7 @@ For T01, check the [blinded inventory proposal](paired-data.md) before requestin
 
 | Track | What a new contributor could bring |
 | --- | --- |
+| [T-2080 · Male slow clicks and Weber's law](slow-click-weber.md) | Both pre-registered passive-array phases (`107` disjoint dates across AEON and WhaleSonic S09) returned `INCONCLUSIVE_LOW_SUPPORT` (`1` / `8–9` AEON dates, `0` / `3` S09 dates), while hunting calibration matched T-1842 (`1.34%`–`2.03%`). Qualifying slow-click bouts scattered `11.3%`–`19.7%` (`12/13` pooled AEON dates `> 3%`, `0/13` in `1.4%–3.0%`) because single-bearing groups in both oceans contain recurring `+0.8–2.5 s` interior steps alongside rare `0.66%–0.78%` smooth runs. Test tag-borne male slow clicks with depth and surfacing sensors to separate breathing pauses or stereotyped phrases from baseline inter-click jitter. |
 | [T-1374 · An inner clock in calls](inner-clock.md) | No clock. Long even calls hold one speed, and a slow last gap in the Pacific is only weakly tied to the opening. Test what sets that last gap. |
 | [T-1339 · Call length and depth](pressure-tempo.md) | No common effect: +.025 per tenfold pressure, 95% −.079 to +.130. Test `1+1+3` below 5 m on new tags. |
 | [T-1376 · Does the last dive count more?](dive-memory.md) | On 43 single-tag dates neighbouring dives are alike in depth and in the silence before them, not clearly in length. Do not shuffle a whale's dives freely in companion tests. |
