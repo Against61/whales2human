@@ -983,6 +983,7 @@ def scan_file_stage_a(row: dict) -> dict:
                     "ocean": row["ocean"],
                     "deployment": row["deployment"],
                     "duty": duty,
+                    "stride_s": row.get("stride_s", str(int(STRIDE_S))),
                     "z_h_m": row["z_h_m"],
                     "gcs_object": obj,
                     "t_call_utc": round(t_utc, 3),
@@ -1021,7 +1022,7 @@ def run_stage_a(schedule_path: pathlib.Path, out_dir: pathlib.Path, tier: int, w
     print(f"Stage-A Tier {tier}: {len(rows)} total files, {len(done_objs)} done, {len(todo)} todo (workers={workers})", flush=True)
 
     coda_fields = [
-        "tier", "ocean", "deployment", "duty", "z_h_m", "gcs_object",
+        "tier", "ocean", "deployment", "duty", "stride_s", "z_h_m", "gcs_object",
         "t_call_utc", "t_block0_utc", "u_call_s", "date_utc", "kind", "isolated",
         "clicks", "snr_db", "colour_db", "first4_ms", "med_ici_ms", "jump",
         "near_pre", "near_post", "gaps_ms",
@@ -1055,6 +1056,211 @@ def run_stage_a(schedule_path: pathlib.Path, out_dir: pathlib.Path, tier: int, w
     f_cod.close()
 
 
+def _utc_to_sample(raws: list[tuple[int, int, float, int]], utc_t: float) -> tuple[int, int] | None:
+    """Find exact sample index and sample rate covering utc_t inside raw sectors."""
+    for rs0, rs1, ts, rsr in raws:
+        dur = (rs1 - rs0) / float(rsr)
+        if ts - 1.0 <= utc_t <= ts + dur + 1.0:
+            s = rs0 + int(round((utc_t - ts) * rsr))
+            return max(rs0, min(rs1 - 1, s)), rsr
+    return None
+
+
+def _scan_tier3_encounter(task: dict) -> dict:
+    """Blind Stage-A Tier-3 native 200 kHz verification for ONE candidate encounter (ZERO Stage-B blocks!)."""
+    dep = task["deployment"]
+    duty = task["duty"]
+    stride_s = float(task["stride_s"])
+    z_h_m = task["z_h_m"]
+    cands = task["candidates"]  # list of (utc, snr10)
+    dep_files = task["dep_files"]  # sorted list of (fts, name, size)
+
+    found_codas = []
+    n_probes = 0
+    n_hints = 0
+    n_expanded = 0
+    hdr_cache: dict[str, dict] = {}
+    expanded_blocks: set[tuple[str, int]] = set()
+
+    try:
+        for utc_c, _snr10 in cands:
+            # Find candidate file whose nominal wall-clock span overlaps utc_c
+            # (Duty-cycled files can span up to 75 min; check files with fts <= utc_c + 120 and fts + 7200 >= utc_c)
+            ov = [f for f in dep_files if f[0] <= utc_c + 120.0 and f[0] + 7200.0 >= utc_c]
+            ov.sort(key=lambda f: abs(f[0] - (utc_c - 1200.0)))
+            hit_file = None
+            hit_samp = None
+            for _fts, fname, fsz in ov:
+                if fname not in hdr_cache:
+                    hdr_cache[fname] = fetch_header(fname, fsz)
+                hdr = hdr_cache[fname]
+                res = _utc_to_sample(hdr["raws"], utc_c)
+                if res is not None:
+                    hit_file = (fname, fsz, hdr)
+                    hit_samp = res
+                    break
+            if hit_file is None:
+                continue
+            fname, fsz, hdr = hit_file
+            s_center, sr = hit_samp
+            raws = hdr["raws"]
+            blocks = hdr["blocks"]
+            # Find enclosing contiguous physical block
+            enc_blk = None
+            for b in blocks:
+                if b[0] <= s_center <= b[1]:
+                    enc_blk = b
+                    break
+            if enc_blk is None:
+                continue
+            bs0, bs1, bu0, _bu1 = enc_blk
+            if duty == "continuous":
+                ps0 = max(bs0, s_center - int(30 * sr))
+                ps1 = min(bs1, s_center + int(30 * sr))
+            else:
+                if (bs1 - bs0) < int(250 * sr):
+                    continue
+                ps0 = max(bs0, s_center - int(30 * sr))
+                ps1 = min(bs1, s_center + int(30 * sr))
+            n_probes += 1
+            x_p, _ = fetch_sample_window(fname, fsz, hdr, ps0, ps1)
+            if len(x_p) < sr:
+                continue
+            sb_p = _sector_bounds_for_window(raws, ps0, ps1, sr)
+            zp = detect_clicks_t4386(x_p, sr, sector_bounds_s=sb_p)
+            grps_p = detect_groups_raw(zp)
+            if not any(coda_hint(g) or bool(coda_kind(g)) for g in grps_p):
+                continue
+            n_hints += 1
+
+            # Expand to full 300 s B_0 block (ZERO B_{+1} or control blocks touched!)
+            if duty == "continuous":
+                eb0 = max(bs0, s_center - int(150 * sr))
+                eb1 = min(bs1, eb0 + int(300 * sr))
+                blk_key = (fname, int(eb0 // (60 * sr)))
+            else:
+                eb0, eb1 = bs0, min(bs1, bs0 + int(300 * sr))
+                blk_key = (fname, bs0)
+            if blk_key in expanded_blocks:
+                continue
+            expanded_blocks.add(blk_key)
+            x_b, _ = fetch_sample_window(fname, fsz, hdr, eb0, eb1)
+            if len(x_b) < int(60 * sr):
+                continue
+            n_expanded += 1
+            sb_b = _sector_bounds_for_window(raws, eb0, eb1, sr)
+            zb = detect_clicks_t4386(x_b, sr, sector_bounds_s=sb_b)
+            for c in detect_codas_t4386(zb):
+                t_rel = float(0.5 * (c["T"][0] + c["T"][-1]))
+                t_utc = _sample_to_utc(raws, eb0 + t_rel * sr)
+                b0_utc = (t_utc - 150.0) if duty == "continuous" else bu0
+                u_call = t_utc - b0_utc
+                found_codas.append({
+                    "tier": "3",
+                    "ocean": "Pacific",
+                    "deployment": dep,
+                    "duty": duty,
+                    "stride_s": str(int(stride_s)),
+                    "z_h_m": z_h_m,
+                    "gcs_object": fname,
+                    "t_call_utc": round(t_utc, 3),
+                    "t_block0_utc": round(b0_utc, 3),
+                    "u_call_s": round(u_call, 2),
+                    "date_utc": datetime.fromtimestamp(t_utc, tz=timezone.utc).strftime("%Y-%m-%d"),
+                    "kind": c["kind"],
+                    "isolated": int(c["isolated"]),
+                    "clicks": len(c["T"]),
+                    "snr_db": round(float(c["s"]), 2),
+                    "colour_db": round(float(c["colour"]), 2),
+                    "first4_ms": round(float(c["g"][:4].sum()), 1),
+                    "med_ici_ms": round(float(np.median(c["g"])), 1),
+                    "jump": round(float(c["jump"]), 3),
+                    "near_pre": c["near_pre"],
+                    "near_post": c["near_post"],
+                    "gaps_ms": " ".join(f"{v:.1f}" for v in c["g"]),
+                })
+        return {"cand_enc_id": task["cand_enc_id"], "deployment": dep, "status": "ok", "n_probes": n_probes, "n_hints": n_hints, "n_expanded": n_expanded, "codas": found_codas}
+    except Exception as e:
+        return {"cand_enc_id": task["cand_enc_id"], "deployment": dep, "status": f"err:{repr(e)[:120]}", "n_probes": n_probes, "n_hints": n_hints, "n_expanded": n_expanded, "codas": found_codas}
+
+
+def run_stage_a_tier3(cands_path: pathlib.Path, catalog_path: pathlib.Path, out_dir: pathlib.Path, workers: int) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    catalog = json.loads(open(catalog_path).read())
+    dep_files: dict[str, list[tuple[float, str, int]]] = {}
+    for dep, items in catalog.items():
+        lst = []
+        for it in items:
+            try:
+                lst.append((_file_time_from_name(it["name"]), it["name"], int(it["size"])))
+            except Exception:
+                continue
+        lst.sort()
+        dep_files[dep] = lst
+
+    tasks_by_id: dict[str, dict] = {}
+    for r in csv.DictReader(open(cands_path), delimiter="\t"):
+        cid = r["cand_enc_id"]
+        if cid not in tasks_by_id:
+            tasks_by_id[cid] = {
+                "cand_enc_id": cid,
+                "deployment": r["deployment"],
+                "duty": r["duty"],
+                "stride_s": r["stride_s"],
+                "z_h_m": r["z_h_m"],
+                "candidates": [],
+                "dep_files": dep_files.get(r["deployment"], []),
+            }
+        tasks_by_id[cid]["candidates"].append((float(r["utc"]), float(r["snr10"])))
+
+    log_path = out_dir / "stage_a_tier3_encs.tsv"
+    coda_path = out_dir / "stage_a_tier3_codas.tsv"
+    done_ids = set()
+    if log_path.exists():
+        for r in csv.DictReader(open(log_path), delimiter="\t"):
+            if r["status"] == "ok":
+                done_ids.add(r["cand_enc_id"])
+    todo = [tasks_by_id[k] for k in sorted(tasks_by_id) if k not in done_ids]
+    print(f"Stage-A Tier 3: {len(tasks_by_id)} candidate encounters, {len(done_ids)} done, {len(todo)} todo (workers={workers})", flush=True)
+
+    coda_fields = [
+        "tier", "ocean", "deployment", "duty", "stride_s", "z_h_m", "gcs_object",
+        "t_call_utc", "t_block0_utc", "u_call_s", "date_utc", "kind", "isolated",
+        "clicks", "snr_db", "colour_db", "first4_ms", "med_ici_ms", "jump",
+        "near_pre", "near_post", "gaps_ms",
+    ]
+    write_log_hdr = not log_path.exists()
+    write_coda_hdr = not coda_path.exists()
+    f_log = open(log_path, "a", newline="")
+    f_cod = open(coda_path, "a", newline="")
+    w_log = csv.writer(f_log, delimiter="\t", lineterminator="\n")
+    w_cod = csv.DictWriter(f_cod, fieldnames=coda_fields, delimiter="\t", lineterminator="\n")
+    if write_log_hdr:
+        w_log.writerow(["cand_enc_id", "deployment", "status", "n_probes", "n_hints", "n_expanded", "n_codas"])
+    if write_coda_hdr:
+        w_cod.writeheader()
+
+    t0 = time.time()
+    n_done = 0
+    tot_codas = 0
+    encs_with_coda = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for res in ex.map(_scan_tier3_encounter, todo):
+            n_done += 1
+            tot_codas += len(res["codas"])
+            if res["codas"]:
+                encs_with_coda += 1
+            w_log.writerow([res["cand_enc_id"], res["deployment"], res["status"], res["n_probes"], res["n_hints"], res["n_expanded"], len(res["codas"])])
+            for c in res["codas"]:
+                w_cod.writerow(c)
+            f_log.flush()
+            f_cod.flush()
+            if n_done % 20 == 0 or n_done == len(todo):
+                print(f"  [{n_done}/{len(todo)}] elapsed={time.time()-t0:.1f}s encs_with_200k_coda={encs_with_coda} total_codas={tot_codas}", flush=True)
+    f_log.close()
+    f_cod.close()
+
+
 def build_roster(coda_paths: list[pathlib.Path], out_roster: pathlib.Path) -> None:
     """Cluster qualifying Stage-A codas into independent encounters (>= 6 h apart within ocean)
     and select ONE deterministic anchor coda per encounter (strictly blind to Stage-B!).
@@ -1082,12 +1288,13 @@ def build_roster(coda_paths: list[pathlib.Path], out_roster: pathlib.Path) -> No
         pool.sort(key=lambda c: (0 if c["kind"] == "fast" else 1, -float(c["snr_db"]), float(c["t_call_utc"])))
         best = dict(pool[0])
         best["encounter"] = str(eid)
+        best["stride_s"] = best.get("stride_s", str(int(STRIDE_S)))
         best["n_codas_in_enc"] = str(len(grp))
         best["n_iso_in_enc"] = str(len(iso_grp))
         roster.append(best)
 
     fields = [
-        "encounter", "tier", "ocean", "deployment", "duty", "z_h_m", "gcs_object",
+        "encounter", "tier", "ocean", "deployment", "duty", "stride_s", "z_h_m", "gcs_object",
         "t_call_utc", "t_block0_utc", "u_call_s", "date_utc", "kind", "isolated",
         "clicks", "snr_db", "colour_db", "first4_ms", "med_ici_ms", "jump",
         "near_pre", "near_post", "n_codas_in_enc", "n_iso_in_enc", "gaps_ms",
@@ -1137,17 +1344,18 @@ def extract_stage_b(roster_path: pathlib.Path, catalog_path: pathlib.Path, out_d
         lst.sort()
         dep_files[dep] = lst
 
-    # Map each encounter to its overlapping .x.flac files covering [t_block0 - 5200, t_block0 + 4200] s
+    # Map each encounter to its overlapping .x.flac files covering [t_block0 - 8.5*stride - 600, t_block0 + 6.5*stride + 600] s
     needed_files: dict[str, tuple[int, str]] = {}
     enc_file_map: dict[str, list[tuple[str, int, str]]] = {}
     for e in roster:
         dep = e["deployment"]
         t0 = float(e["t_block0_utc"])
-        lo_t, hi_t = t0 - 5200.0, t0 + 4200.0
+        stride_e = float(e.get("stride_s", STRIDE_S))
+        lo_t, hi_t = t0 - (8.5 * stride_e + 600.0), t0 + (6.5 * stride_e + 600.0)
         matched = []
         for fts, fname, fsz, fmd5 in dep_files.get(dep, []):
-            # A HARP .x.flac spans ~37.5 to ~75 min wall-clock -> include if [fts - 600, fts + 5400] overlaps [lo_t, hi_t]
-            if fts <= hi_t + 600.0 and fts + 5400.0 >= lo_t:
+            # A HARP .x.flac spans ~37.5 to ~120 min wall-clock -> include if [fts - 600, fts + 7800] overlaps [lo_t, hi_t]
+            if fts <= hi_t + 600.0 and fts + 7800.0 >= lo_t:
                 matched.append((fname, fsz, fmd5))
                 needed_files[fname] = (fsz, fmd5)
         enc_file_map[e["encounter"]] = matched
@@ -1210,61 +1418,61 @@ def extract_stage_b(roster_path: pathlib.Path, catalog_path: pathlib.Path, out_d
                 local_hdrs[fname] = parse_flac_harp_header(hdr_buf)
                 local_paths[fname] = lp
 
-        # Build unified list of physical ON-blocks / raw-sectors across the encounter's files
-        all_phys_blocks = []  # (u0, u1, fname, s0, s1)
+        # Build unified cross-file raw-sector list & contiguous physical ON-block spans (handles 300 s blocks split across 2 files!)
         all_raws = []         # (u0, u1, fname, rs0, rs1, rsr)
         for fname, _, _ in files_e:
             hdr = local_hdrs[fname]
-            for bs0, bs1, bu0, bu1 in hdr["blocks"]:
-                all_phys_blocks.append((bu0, bu1, fname, bs0, bs1))
             for rs0, rs1, rts, rsr in hdr["raws"]:
                 all_raws.append((rts, rts + (rs1 - rs0) / float(rsr), fname, rs0, rs1, rsr))
-        all_phys_blocks.sort()
         all_raws.sort()
 
+        phys_spans = []       # (span_u0, span_u1) merged across adjacent files when gap <= 2.0 s
+        for r_u0, r_u1, *_ in all_raws:
+            if phys_spans and abs(r_u0 - phys_spans[-1][1]) <= 2.0:
+                phys_spans[-1] = (phys_spans[-1][0], max(phys_spans[-1][1], r_u1))
+            else:
+                phys_spans.append((r_u0, r_u1))
+
         e_rows.append([eid, e["ocean"], e["deployment"], e["date_utc"], e["kind"], e["isolated"], e["u_call_s"]])
+        stride_e = float(e.get("stride_s", STRIDE_S))
+        sr = local_hdrs[files_e[0][0]]["sr"] if files_e else 200000
+        n_tot = int(BLOCK_S * sr)
         n_whole = 0
         for k in ALL_KS:
-            target_u0 = t_b0 + k * STRIDE_S
-            target_u1 = target_u0 + BLOCK_S
+            target_u0 = t_b0 + k * stride_e
 
-            if duty == "5on5off":
-                # Match physical 300 s ON block whose start is within +/- 60 s of target_u0 (handles +/-1 s HARP tick jitter)
-                cands = [b for b in all_phys_blocks if abs(b[0] - target_u0) <= 60.0 and (b[1] - b[0]) >= 285.0]
+            if duty != "continuous":
+                # Match cross-file physical >=285 s ON block whose start is within +/- 60 s of target_u0 (handles +/-1 s HARP tick jitter)
+                cands = [sp for sp in phys_spans if abs(sp[0] - target_u0) <= 60.0 and (sp[1] - sp[0]) >= 285.0]
                 if not cands:
                     b_rows.append([eid, k, 0])
                     continue
-                bu0, bu1, fname, bs0, bs1 = min(cands, key=lambda b: abs(b[0] - target_u0))
-                hdr = local_hdrs[fname]
-                sr = hdr["sr"]
-                want_samp = int(BLOCK_S * sr)
-                s_end = min(bs1, bs0 + want_samp)
-                x_blk, _ = decode_local_sample_window(local_paths[fname], hdr, bs0, s_end)
-                sb_blk = _sector_bounds_for_window(hdr["raws"], bs0, s_end, sr)
+                use_u0 = min(cands, key=lambda sp: abs(sp[0] - target_u0))[0]
             else:
-                # Continuous recording: assemble exact [target_u0, target_u1] across 1 or 2 files
-                sr = local_hdrs[files_e[0][0]]["sr"]
-                n_tot = int(BLOCK_S * sr)
-                x_blk = np.zeros(n_tot, dtype=np.float32)
-                cov = 0
-                sb_blk = []
-                for r_u0, r_u1, fname, rs0, rs1, rsr in all_raws:
-                    ov0 = max(target_u0, r_u0)
-                    ov1 = min(target_u1, r_u1)
-                    if ov1 - ov0 <= 0.01:
-                        continue
-                    sa = rs0 + int(round((ov0 - r_u0) * rsr))
-                    sb = rs0 + int(round((ov1 - r_u0) * rsr))
-                    seg, _ = decode_local_sample_window(local_paths[fname], local_hdrs[fname], sa, sb)
-                    dst = int(round((ov0 - target_u0) * sr))
-                    ln_c = min(len(seg), n_tot - dst)
-                    if ln_c > 0 and dst >= 0:
-                        x_blk[dst : dst + ln_c] = seg[:ln_c]
-                        cov += ln_c
-                        sb_blk.append((r_u0 - target_u0, r_u1 - target_u0))
-                if cov < int(285.0 * sr):
-                    b_rows.append([eid, k, 0])
+                use_u0 = target_u0
+            use_u1 = use_u0 + BLOCK_S
+
+            # Assemble exact [use_u0, use_u1] across 1 or 2 files via raw sectors
+            x_blk = np.zeros(n_tot, dtype=np.float32)
+            cov = 0
+            sb_blk = []
+            for r_u0, r_u1, fname, rs0, rs1, rsr in all_raws:
+                ov0 = max(use_u0, r_u0)
+                ov1 = min(use_u1, r_u1)
+                if ov1 - ov0 <= 0.01:
                     continue
+                sa = rs0 + int(round((ov0 - r_u0) * rsr))
+                sb = rs0 + int(round((ov1 - r_u0) * rsr))
+                seg, _ = decode_local_sample_window(local_paths[fname], local_hdrs[fname], sa, sb)
+                dst = int(round((ov0 - use_u0) * sr))
+                ln_c = min(len(seg), n_tot - dst)
+                if ln_c > 0 and dst >= 0:
+                    x_blk[dst : dst + ln_c] = seg[:ln_c]
+                    cov += ln_c
+                    sb_blk.append((r_u0 - use_u0, r_u1 - use_u0))
+            if cov < int(285.0 * sr):
+                b_rows.append([eid, k, 0])
+                continue
 
             res_b = analyze_block_audio(x_blk, sr, sb_blk)
             b_rows.append([eid, k, res_b["whole"]])
@@ -1317,6 +1525,12 @@ def main():
     p_a.add_argument("--tier", type=int, required=True)
     p_a.add_argument("--workers", type=int, default=8)
 
+    p_a3 = sub.add_parser("stage-a-tier3", help="Run blind Stage-A Tier-3 native 200 kHz verification on T-2639 candidates")
+    p_a3.add_argument("--candidates", type=pathlib.Path, required=True)
+    p_a3.add_argument("--catalog", type=pathlib.Path, required=True)
+    p_a3.add_argument("--out", type=pathlib.Path, required=True)
+    p_a3.add_argument("--workers", type=int, default=10)
+
     p_r = sub.add_parser("build-roster", help="Build blind encounter roster from Stage-A codas")
     p_r.add_argument("--codas", type=pathlib.Path, nargs="+", required=True)
     p_r.add_argument("--out", type=pathlib.Path, required=True)
@@ -1333,6 +1547,8 @@ def main():
         run_selftest()
     elif args.cmd == "stage-a":
         run_stage_a(args.schedule, args.out, args.tier, args.workers)
+    elif args.cmd == "stage-a-tier3":
+        run_stage_a_tier3(args.candidates, args.catalog, args.out, args.workers)
     elif args.cmd == "build-roster":
         build_roster(args.codas, args.out)
     elif args.cmd == "stage-b":
