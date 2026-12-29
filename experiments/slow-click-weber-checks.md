@@ -67,8 +67,13 @@ Passing `--audio-dir-p2 "$D2"` to `experiments/slow_click_weber_check.py` verifi
 
 ---
 
-## 4. Reproducible post-hoc diagnostics (`experiments/slow_click_weber_diagnostics.py`)
+## 4. Reproducible post-hoc diagnostics & review amendments (`experiments/slow_click_weber_diagnostics.py`)
 
-Verified exit code `0` in both TSV-only mode and full raw-audio mode (`--audio-p1 "$D1" --audio-p2 "$D2"`):
-- Exploratory pooled P1+P2 AEON `E_1beat`: `15.08% [8.52%, 19.10%]` (`13` dates, `112` triplets, LODO `[13.60%, 15.35%]`, `12/13 > 3.0%`, `0/13` in `1.4%–3.0%`, `1/13 < 1.0%`).
-- Tight `0.018 ms` 3D-TDOA + `2.0 s` multipath-collapse forensic audit (no weak-click rescue): Phase-2 AEON `13.01%` (`10` dates, `IQR [9.35%, 21.06%]`), Combined AEON `15.34%` (`12` dates, `IQR [9.60%, 22.49%]`), Phase-2 S09 `21.62%` (`4` dates).
+Updated after maintainer review on 2026-12-29 so **every** post-hoc check runs offline from committed TSVs (`python3 -I experiments/slow_click_weber_diagnostics.py`, exit code `0`, zero raw audio required):
+
+- **Exploratory pooled P1+P2 AEON `E_1beat`:** `15.08% [8.52%, 19.10%]` (`13` dates, `112` triplets, LODO `[13.60%, 15.35%]`, `12/13 > 3.0%`, `0/13` in `1.4%–3.0%` [note `1/12` tight-bearing dates, `2023-09-07` at `2.68%`, lies inside `1.4%–3.0%`], `1/13 < 1.0%`).
+- **All-slow-tracks interior-step & leave-longest-out test (vs shuffled gaps):**
+  - Pure `[2.5, 10.0] s` `3–6`-gap groups: AEON longest-gap interior = `43/88` vs `43.6` expected (`perm p = 0.6025`); S09 `19/36` vs `16.6` expected (`perm p = 0.2608`).
+  - Leave-longest-out adjacent pair `|Δg|/g`: AEON `3.70%` (`n = 280` pairs) vs `4.67%` shuffled (`p = 0.0130`), track-median `6.24%` (`41` tracks); S09 `13.29%` (`n = 56` pairs) vs `18.92%` shuffled (`p = 0.2169`), track-median `24.23%` (`27` tracks).
+  - Showcase tracks leave-longest-out medians: only `P2T00123` (`0.5%`, usual gap `3.49 s` below the scored `3.5–8.0 s` band) stays below `1.5%`; the other seven stepped tracks span `2.3%–7.8%`, and S09 `2023-12-09` (`2.6%`) is one date recorded on both triangles (`TriA` / `TriB`).
+- **Tight `0.018 ms` 3D-TDOA + `2.0 s` multipath-collapse audit (recomputed directly from committed `slow-click-weber-tight-tdoa-tracks.tsv` & `slow-click-weber-tight-tdoa-clicks.tsv`, `20` tracks, `734` clicks with per-click `t_pk_s`, `t_onset25_s`, `tau01_ms`, `tau02_ms`, `tau03_ms`):** Phase-2 AEON `13.01%` (`10` dates, `IQR [9.35%, 21.06%]`, `1/10` in `[1.4, 3.0]%`), Combined AEON `15.34%` (`12` dates, `IQR [9.60%, 22.49%]`, `11/12 > 3.0%`, `1/12` in `[1.4, 3.0]%` = `2023-09-07` at `2.68%`), Phase-2 S09 `21.62%` (`4` dates). Regenerating the tight-TDOA TSVs from pinned raw audio (`--export-tight-tdoa --audio-p1 "$D1" --audio-p2 "$D2"`) exited `0` with identical values.
