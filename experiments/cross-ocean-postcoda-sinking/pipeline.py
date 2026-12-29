@@ -1361,8 +1361,10 @@ def run_stage_a_fullfiles(files_tsv: pathlib.Path, out_dir: pathlib.Path, worker
     t0 = time.time()
     n_done = 0
     tot_c = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        for res in ex.map(_scan_fullfile_stage_a, todo):
+    with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_scan_fullfile_stage_a, r) for r in todo]
+        for fut in concurrent.futures.as_completed(futs):
+            res = fut.result()
             n_done += 1
             tot_c += len(res["codas"])
             w_log.writerow([res["gcs_object"], res["status"], res["n_blocks"], len(res["codas"])])
@@ -1370,7 +1372,7 @@ def run_stage_a_fullfiles(files_tsv: pathlib.Path, out_dir: pathlib.Path, worker
                 w_cod.writerow(c)
             f_log.flush()
             f_cod.flush()
-            if n_done % 10 == 0 or n_done == len(todo):
+            if n_done % 5 == 0 or n_done == len(todo):
                 print(f"  [{n_done}/{len(todo)}] elapsed={time.time()-t0:.1f}s codas_found={tot_c}", flush=True)
     f_log.close()
     f_cod.close()
@@ -1437,127 +1439,79 @@ def _file_time_from_name(name: str) -> float:
     return dt.timestamp()
 
 
-def extract_stage_b(roster_path: pathlib.Path, catalog_path: pathlib.Path, out_dir: pathlib.Path, tmp_dir: pathlib.Path) -> None:
-    """Download each needed Stage-B .x.flac file transiently, pin 64-char SHA-256, extract all 15
-    300 s blocks B_{-8}..B_{+6} per encounter, delete raw audio, and write Stage-B tables.
-    """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    roster = list(csv.DictReader(open(roster_path)))
-    catalog = json.loads(open(catalog_path).read())  # deployment -> list of {name, size, md5}
+def _process_stage_b_encounter(args_tuple: tuple) -> dict:
+    """Process one Stage-B encounter: download overlapping .x.flac files, pin SHA-256, extract 15 blocks, unlink raw audio."""
+    e, files_e, tmp_root = args_tuple
+    eid = e["encounter"]
+    duty = e["duty"]
+    t_b0 = float(e["t_block0_utc"])
+    stride_e = float(e.get("stride_s", STRIDE_S))
+    enc_tmp = pathlib.Path(tmp_root) / f"enc_{eid}"
+    enc_tmp.mkdir(parents=True, exist_ok=True)
 
-    # Index catalog files by deployment with approximate UTC times
-    dep_files: dict[str, list[tuple[float, str, int, str]]] = {}
-    for dep, items in catalog.items():
-        lst = []
-        for it in items:
-            try:
-                ts = _file_time_from_name(it["name"])
-                lst.append((ts, it["name"], int(it["size"]), it["md5"]))
-            except Exception:
-                continue
-        lst.sort()
-        dep_files[dep] = lst
-
-    # Map each encounter to its overlapping .x.flac files covering [t_block0 - 8.5*stride - 600, t_block0 + 6.5*stride + 600] s
-    needed_files: dict[str, tuple[int, str]] = {}
-    enc_file_map: dict[str, list[tuple[str, int, str]]] = {}
-    for e in roster:
-        dep = e["deployment"]
-        t0 = float(e["t_block0_utc"])
-        stride_e = float(e.get("stride_s", STRIDE_S))
-        lo_t, hi_t = t0 - (8.5 * stride_e + 600.0), t0 + (6.5 * stride_e + 600.0)
-        matched = []
-        for fts, fname, fsz, fmd5 in dep_files.get(dep, []):
-            # A HARP .x.flac spans ~37.5 to ~120 min wall-clock -> include if [fts - 600, fts + 7800] overlaps [lo_t, hi_t]
-            if fts <= hi_t + 600.0 and fts + 7800.0 >= lo_t:
-                matched.append((fname, fsz, fmd5))
-                needed_files[fname] = (fsz, fmd5)
-        enc_file_map[e["encounter"]] = matched
-
-    print(f"Stage-B: {len(roster)} encounters requiring {len(needed_files)} unique .x.flac files", flush=True)
-
-    # Process encounter by encounter, caching downloaded files transiently and deleting once no later encounter needs them
-    last_use = {}
-    for idx, e in enumerate(roster):
-        for fname, _, _ in enc_file_map[e["encounter"]]:
-            last_use[fname] = idx
-
-    sha_records: dict[str, dict] = {}
+    sha_local: dict[str, dict] = {}
     local_hdrs: dict[str, dict] = {}
     local_paths: dict[str, pathlib.Path] = {}
-
-    e_rows, b_rows, p_rows, t_rows = [], [], [], []
     t_start = time.time()
 
-    for idx, e in enumerate(roster):
-        eid = e["encounter"]
-        duty = e["duty"]
-        t_b0 = float(e["t_block0_utc"])
-        files_e = enc_file_map[eid]
-
-        # Download any uncached files for this encounter and pin exact SHA-256
+    try:
         for fname, fsz, fmd5 in files_e:
-            if fname not in local_paths:
-                lp = tmp_dir / fname.split("/")[-1]
-                url = BUCKET_URL + urllib.parse.quote(fname, safe="/")
-                h = hashlib.sha256()
-                n_bytes = 0
-                for attempt in range(6):
-                    try:
-                        h = hashlib.sha256()
-                        n_bytes = 0
-                        with urllib.request.urlopen(url, timeout=120) as r, open(lp, "wb") as out_f:
-                            while True:
-                                chunk = r.read(1 << 20)
-                                if not chunk:
-                                    break
-                                out_f.write(chunk)
-                                h.update(chunk)
-                                n_bytes += len(chunk)
-                        if n_bytes == fsz:
-                            break
-                    except Exception as ex:
-                        if attempt == 5:
-                            raise RuntimeError(f"Download failed {fname}: {ex}")
-                        time.sleep(1.0 + 2.0 * attempt)
-                sha_records[fname] = {
-                    "deployment": e["deployment"],
-                    "gcs_object": fname,
-                    "size_bytes": n_bytes,
-                    "gcs_md5": fmd5,
-                    "sha256": h.hexdigest(),
-                }
-                with open(lp, "rb") as rf:
-                    hdr_buf = rf.read(min(n_bytes, 131072))
-                local_hdrs[fname] = parse_flac_harp_header(hdr_buf)
-                local_paths[fname] = lp
+            lp = enc_tmp / fname.split("/")[-1]
+            url = BUCKET_URL + urllib.parse.quote(fname, safe="/")
+            h = hashlib.sha256()
+            n_bytes = 0
+            for attempt in range(6):
+                try:
+                    h = hashlib.sha256()
+                    n_bytes = 0
+                    with urllib.request.urlopen(url, timeout=180) as r, open(lp, "wb") as out_f:
+                        while True:
+                            chunk = r.read(1 << 20)
+                            if not chunk:
+                                break
+                            out_f.write(chunk)
+                            h.update(chunk)
+                            n_bytes += len(chunk)
+                    if n_bytes == fsz:
+                        break
+                except Exception as ex:
+                    if attempt == 5:
+                        raise RuntimeError(f"Download failed {fname}: {ex}")
+                    time.sleep(1.0 + 2.0 * attempt)
+            sha_local[fname] = {
+                "deployment": e["deployment"],
+                "gcs_object": fname,
+                "size_bytes": n_bytes,
+                "gcs_md5": fmd5,
+                "sha256": h.hexdigest(),
+            }
+            with open(lp, "rb") as rf:
+                hdr_buf = rf.read(min(n_bytes, 131072))
+            local_hdrs[fname] = parse_flac_harp_header(hdr_buf)
+            local_paths[fname] = lp
 
-        # Build unified cross-file raw-sector list & contiguous physical ON-block spans (handles 300 s blocks split across 2 files!)
-        all_raws = []         # (u0, u1, fname, rs0, rs1, rsr)
+        all_raws = []
         for fname, _, _ in files_e:
             hdr = local_hdrs[fname]
             for rs0, rs1, rts, rsr in hdr["raws"]:
                 all_raws.append((rts, rts + (rs1 - rs0) / float(rsr), fname, rs0, rs1, rsr))
         all_raws.sort()
 
-        phys_spans = []       # (span_u0, span_u1) merged across adjacent files when gap <= 2.0 s
+        phys_spans = []
         for r_u0, r_u1, *_ in all_raws:
             if phys_spans and abs(r_u0 - phys_spans[-1][1]) <= 2.0:
                 phys_spans[-1] = (phys_spans[-1][0], max(phys_spans[-1][1], r_u1))
             else:
                 phys_spans.append((r_u0, r_u1))
 
-        e_rows.append([eid, e["ocean"], e["deployment"], e["date_utc"], e["kind"], e["isolated"], e["u_call_s"]])
-        stride_e = float(e.get("stride_s", STRIDE_S))
+        e_row = [eid, e["ocean"], e["deployment"], e["date_utc"], e["kind"], e["isolated"], e["u_call_s"]]
+        b_rows, p_rows, t_rows = [], [], []
         sr = local_hdrs[files_e[0][0]]["sr"] if files_e else 200000
         n_tot = int(BLOCK_S * sr)
         n_whole = 0
         for k in ALL_KS:
             target_u0 = t_b0 + k * stride_e
-
             if duty != "continuous":
-                # Match cross-file physical >=285 s ON block whose start is within +/- 60 s of target_u0 (handles +/-1 s HARP tick jitter)
                 cands = [sp for sp in phys_spans if abs(sp[0] - target_u0) <= 60.0 and (sp[1] - sp[0]) >= 285.0]
                 if not cands:
                     b_rows.append([eid, k, 0])
@@ -1567,7 +1521,6 @@ def extract_stage_b(roster_path: pathlib.Path, catalog_path: pathlib.Path, out_d
                 use_u0 = target_u0
             use_u1 = use_u0 + BLOCK_S
 
-            # Assemble exact [use_u0, use_u1] across 1 or 2 files via raw sectors
             x_blk = np.zeros(n_tot, dtype=np.float32)
             cov = 0
             sb_blk = []
@@ -1597,17 +1550,103 @@ def extract_stage_b(roster_path: pathlib.Path, catalog_path: pathlib.Path, out_d
                     p_rows.append([eid, k, round(float(pr[0]), 1), round(float(pr[1]), 1), round(float(pr[2]), 1), round(float(pr[3]), 1)])
                 for tr in res_b["turned"]:
                     t_rows.append([eid, k, round(float(tr[0]), 1), round(float(tr[1]), 1), round(float(tr[2]), 1), round(float(tr[3]), 1)])
+        return {
+            "eid": eid, "deployment": e["deployment"], "date_utc": e["date_utc"],
+            "n_whole": n_whole, "elapsed": time.time() - t_start,
+            "e_row": e_row, "b_rows": b_rows, "p_rows": p_rows, "t_rows": t_rows, "sha": sha_local,
+        }
+    finally:
+        for lp in local_paths.values():
+            try:
+                lp.unlink()
+            except OSError:
+                pass
+        try:
+            enc_tmp.rmdir()
+        except OSError:
+            pass
 
-        # Delete any temporary .x.flac files no longer needed by later encounters
-        for fname, _, _ in files_e:
-            if last_use.get(fname, -1) <= idx and fname in local_paths:
-                try:
-                    local_paths[fname].unlink()
-                except OSError:
-                    pass
-                del local_paths[fname]
 
-        print(f"  Encounter {eid} ({idx+1}/{len(roster)}, {e['deployment']} {e['date_utc']}): whole_blocks={n_whole}/15, elapsed={time.time()-t_start:.1f}s", flush=True)
+def extract_stage_b(roster_path: pathlib.Path, catalog_path: pathlib.Path, out_dir: pathlib.Path, tmp_dir: pathlib.Path, workers: int = 4) -> None:
+    """Download each needed Stage-B .x.flac file transiently, pin 64-char SHA-256, extract all 15
+    300 s blocks B_{-8}..B_{+6} per encounter, delete raw audio, and write Stage-B tables.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    roster = list(csv.DictReader(open(roster_path)))
+    catalog = json.loads(open(catalog_path).read())  # deployment -> list of {name, size, md5}
+
+    dep_files: dict[str, list[tuple[float, str, int, str]]] = {}
+    for dep, items in catalog.items():
+        lst = []
+        for it in items:
+            try:
+                ts = _file_time_from_name(it["name"])
+                lst.append((ts, it["name"], int(it["size"]), it["md5"]))
+            except Exception:
+                continue
+        lst.sort()
+        dep_files[dep] = lst
+
+    span_by_duty = {"continuous": 2700.0, "5on1off": 3300.0, "5on2off": 3900.0, "5on1.25off": 3300.0, "5on3off": 4300.0, "5on5off": 5200.0}
+    needed_files: dict[str, tuple[int, str]] = {}
+    enc_file_map: dict[str, list[tuple[str, int, str]]] = {}
+    for e in roster:
+        dep = e["deployment"]
+        t0 = float(e["t_block0_utc"])
+        stride_e = float(e.get("stride_s", STRIDE_S))
+        fspan = span_by_duty.get(e["duty"], 5400.0)
+        lo_t, hi_t = t0 - (8.0 * stride_e + 120.0), t0 + (6.0 * stride_e + BLOCK_S + 120.0)
+        matched = []
+        for fts, fname, fsz, fmd5 in dep_files.get(dep, []):
+            if fts <= hi_t + 120.0 and fts + fspan >= lo_t:
+                matched.append((fname, fsz, fmd5))
+                needed_files[fname] = (fsz, fmd5)
+        enc_file_map[e["encounter"]] = matched
+
+    tot_gb = sum(v[0] for v in needed_files.values()) / 1e9
+    print(f"Stage-B: {len(roster)} encounters requiring {len(needed_files)} unique .x.flac files ({tot_gb:.2f} GB, workers={workers})", flush=True)
+
+    # Resumable per-encounter cache in out_dir/_enc_cache (deleted once merged into final CSVs)
+    cache_dir = out_dir / "_enc_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    todo_tasks = []
+    done_results = {}
+    for e in roster:
+        eid = e["encounter"]
+        cp = cache_dir / f"enc_{eid}.json"
+        if cp.exists():
+            done_results[eid] = json.loads(cp.read_text())
+        else:
+            todo_tasks.append((e, enc_file_map[eid], str(tmp_dir)))
+    print(f"Stage-B: {len(done_results)} cached, {len(todo_tasks)} todo", flush=True)
+
+    t_all = time.time()
+    n_done = len(done_results)
+    if todo_tasks:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_process_stage_b_encounter, t) for t in todo_tasks]
+            for fut in concurrent.futures.as_completed(futs):
+                res = fut.result()
+                eid = res["eid"]
+                (cache_dir / f"enc_{eid}.json").write_text(json.dumps(res))
+                done_results[eid] = res
+                n_done += 1
+                print(
+                    f"  Encounter {eid} ({n_done}/{len(roster)}, {res['deployment']} {res['date_utc']}): "
+                    f"whole_blocks={res['n_whole']}/15, enc_s={res['elapsed']:.1f}s, total_s={time.time()-t_all:.1f}s",
+                    flush=True,
+                )
+
+    e_rows, b_rows, p_rows, t_rows = [], [], [], []
+    sha_records: dict[str, dict] = {}
+    for e in roster:
+        res = done_results[e["encounter"]]
+        e_rows.append(res["e_row"])
+        b_rows.extend(res["b_rows"])
+        p_rows.extend(res["p_rows"])
+        t_rows.extend(res["t_rows"])
+        sha_records.update(res["sha"])
 
     for fn, hdr_cols, rows_out in [
         ("encounters.csv", ["encounter", "ocean", "deployment", "date_utc", "kind", "isolated", "u_call_s"], e_rows),
@@ -1626,6 +1665,7 @@ def extract_stage_b(roster_path: pathlib.Path, catalog_path: pathlib.Path, out_d
         w.writeheader()
         for fn_k in sorted(sha_records):
             w.writerow(sha_records[fn_k])
+    shutil.rmtree(cache_dir, ignore_errors=True)
     print(f"Stage-B complete: {len(e_rows)} encounters, {len(p_rows)} forward pieces, {len(t_rows)} reversed pieces, {len(sha_records)} SHA-256 pinned files.")
 
 
@@ -1660,6 +1700,7 @@ def main():
     p_b.add_argument("--catalog", type=pathlib.Path, required=True)
     p_b.add_argument("--out", type=pathlib.Path, required=True)
     p_b.add_argument("--tmp", type=pathlib.Path, required=True)
+    p_b.add_argument("--workers", type=int, default=4)
 
     ap.add_argument("--self-test", action="store_true", help="Alias for self-test")
     args = ap.parse_args()
@@ -1674,7 +1715,7 @@ def main():
     elif args.cmd == "build-roster":
         build_roster(args.codas, args.out)
     elif args.cmd == "stage-b":
-        extract_stage_b(args.roster, args.catalog, args.out, args.tmp)
+        extract_stage_b(args.roster, args.catalog, args.out, args.tmp, args.workers)
     else:
         ap.print_help()
 
