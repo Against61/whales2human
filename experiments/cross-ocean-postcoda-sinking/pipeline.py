@@ -1069,6 +1069,7 @@ def _utc_to_sample(raws: list[tuple[int, int, float, int]], utc_t: float) -> tup
 def _scan_tier3_encounter(task: dict) -> dict:
     """Blind Stage-A Tier-3 native 200 kHz verification for ONE candidate encounter (ZERO Stage-B blocks!)."""
     dep = task["deployment"]
+    ocean = task.get("ocean", "Pacific")
     duty = task["duty"]
     stride_s = float(task["stride_s"])
     z_h_m = task["z_h_m"]
@@ -1156,8 +1157,8 @@ def _scan_tier3_encounter(task: dict) -> dict:
                 b0_utc = (t_utc - 150.0) if duty == "continuous" else bu0
                 u_call = t_utc - b0_utc
                 found_codas.append({
-                    "tier": "3",
-                    "ocean": "Pacific",
+                    "tier": task.get("tier", "3"),
+                    "ocean": ocean,
                     "deployment": dep,
                     "duty": duty,
                     "stride_s": str(int(stride_s)),
@@ -1204,6 +1205,8 @@ def run_stage_a_tier3(cands_path: pathlib.Path, catalog_path: pathlib.Path, out_
         if cid not in tasks_by_id:
             tasks_by_id[cid] = {
                 "cand_enc_id": cid,
+                "tier": r.get("tier", "3"),
+                "ocean": r.get("ocean", "Pacific"),
                 "deployment": r["deployment"],
                 "duty": r["duty"],
                 "stride_s": r["stride_s"],
