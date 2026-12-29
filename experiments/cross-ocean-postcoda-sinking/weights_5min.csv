@@ -1,0 +1,11 @@
+what,lag_blocks,mean,sd,weight
+constant,,0,1,0.011907
+share_rising,1,0.08016,0.13048,0.006802
+share_sinking,1,0.12870,0.18399,-0.001532
+ln_1_plus_pieces,1,1.78744,1.14537,0.000513
+share_rising,2,0.06804,0.12252,0.004351
+share_sinking,2,0.11480,0.17904,-0.017239
+ln_1_plus_pieces,2,1.52938,1.20470,-0.005597
+share_rising,3,0.06222,0.12054,-0.010376
+share_sinking,3,0.09655,0.17071,-0.022503
+ln_1_plus_pieces,3,1.30863,1.22937,0.003583
