@@ -1264,6 +1264,118 @@ def run_stage_a_tier3(cands_path: pathlib.Path, catalog_path: pathlib.Path, out_
     f_cod.close()
 
 
+def _scan_fullfile_stage_a(row: dict) -> dict:
+    """Blind Stage-A scan of every 300 s block of one .x.flac file (ZERO echo tables or Stage-B outcomes!)."""
+    obj = row["gcs_object"]
+    sz = int(row["size_bytes"])
+    duty = row["duty"]
+    try:
+        hdr = fetch_header(obj, sz)
+        sr = hdr["sr"]
+        raws = hdr["raws"]
+        blocks = hdr["blocks"]
+        if sr < 100000 or not blocks:
+            return {"gcs_object": obj, "status": "bad_hdr", "n_blocks": 0, "codas": []}
+        slots = []  # (eb0, eb1, bu0)
+        if duty == "continuous":
+            b_all = blocks[0]
+            s_cur = b_all[0]
+            step_s = int(BLOCK_S * sr)
+            while s_cur + int(60 * sr) <= b_all[1]:
+                eb1 = min(b_all[1], s_cur + step_s)
+                slots.append((s_cur, eb1, _sample_to_utc(raws, s_cur)))
+                s_cur += step_s
+        else:
+            for bs0, bs1, bu0, _bu1 in blocks:
+                if (bs1 - bs0) >= int(250 * sr):
+                    slots.append((bs0, min(bs1, bs0 + int(BLOCK_S * sr)), bu0))
+        found = []
+        for eb0, eb1, bu0 in slots:
+            x_b, _ = fetch_sample_window(obj, sz, hdr, eb0, eb1)
+            if len(x_b) < int(60 * sr):
+                continue
+            sb_b = _sector_bounds_for_window(raws, eb0, eb1, sr)
+            zb = detect_clicks_t4386(x_b, sr, sector_bounds_s=sb_b)
+            for c in detect_codas_t4386(zb):
+                t_rel = float(0.5 * (c["T"][0] + c["T"][-1]))
+                t_utc = _sample_to_utc(raws, eb0 + t_rel * sr)
+                b0_utc = (t_utc - 150.0) if duty == "continuous" else bu0
+                u_call = t_utc - b0_utc
+                found.append({
+                    "tier": row.get("tier", "3C"),
+                    "ocean": row["ocean"],
+                    "deployment": row["deployment"],
+                    "duty": duty,
+                    "stride_s": row["stride_s"],
+                    "z_h_m": row["z_h_m"],
+                    "gcs_object": obj,
+                    "t_call_utc": round(t_utc, 3),
+                    "t_block0_utc": round(b0_utc, 3),
+                    "u_call_s": round(u_call, 2),
+                    "date_utc": datetime.fromtimestamp(t_utc, tz=timezone.utc).strftime("%Y-%m-%d"),
+                    "kind": c["kind"],
+                    "isolated": int(c["isolated"]),
+                    "clicks": len(c["T"]),
+                    "snr_db": round(float(c["s"]), 2),
+                    "colour_db": round(float(c["colour"]), 2),
+                    "first4_ms": round(float(c["g"][:4].sum()), 1),
+                    "med_ici_ms": round(float(np.median(c["g"])), 1),
+                    "jump": round(float(c["jump"]), 3),
+                    "near_pre": c["near_pre"],
+                    "near_post": c["near_post"],
+                    "gaps_ms": " ".join(f"{v:.1f}" for v in c["g"]),
+                })
+        return {"gcs_object": obj, "status": "ok", "n_blocks": len(slots), "codas": found}
+    except Exception as e:
+        return {"gcs_object": obj, "status": f"err:{repr(e)[:120]}", "n_blocks": 0, "codas": []}
+
+
+def run_stage_a_fullfiles(files_tsv: pathlib.Path, out_dir: pathlib.Path, workers: int) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows = list(csv.DictReader(open(files_tsv), delimiter="\t"))
+    log_path = out_dir / "stage_a_tier3c_files.tsv"
+    coda_path = out_dir / "stage_a_tier3c_codas.tsv"
+    done_objs = set()
+    if log_path.exists():
+        for r in csv.DictReader(open(log_path), delimiter="\t"):
+            if r["status"] == "ok":
+                done_objs.add(r["gcs_object"])
+    todo = [r for r in rows if r["gcs_object"] not in done_objs]
+    print(f"Stage-A Fullfiles: {len(rows)} files, {len(done_objs)} done, {len(todo)} todo (workers={workers})", flush=True)
+    coda_fields = [
+        "tier", "ocean", "deployment", "duty", "stride_s", "z_h_m", "gcs_object",
+        "t_call_utc", "t_block0_utc", "u_call_s", "date_utc", "kind", "isolated",
+        "clicks", "snr_db", "colour_db", "first4_ms", "med_ici_ms", "jump",
+        "near_pre", "near_post", "gaps_ms",
+    ]
+    w_lh = not log_path.exists()
+    w_ch = not coda_path.exists()
+    f_log = open(log_path, "a", newline="")
+    f_cod = open(coda_path, "a", newline="")
+    w_log = csv.writer(f_log, delimiter="\t", lineterminator="\n")
+    w_cod = csv.DictWriter(f_cod, fieldnames=coda_fields, delimiter="\t", lineterminator="\n")
+    if w_lh:
+        w_log.writerow(["gcs_object", "status", "n_blocks", "n_codas"])
+    if w_ch:
+        w_cod.writeheader()
+    t0 = time.time()
+    n_done = 0
+    tot_c = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for res in ex.map(_scan_fullfile_stage_a, todo):
+            n_done += 1
+            tot_c += len(res["codas"])
+            w_log.writerow([res["gcs_object"], res["status"], res["n_blocks"], len(res["codas"])])
+            for c in res["codas"]:
+                w_cod.writerow(c)
+            f_log.flush()
+            f_cod.flush()
+            if n_done % 10 == 0 or n_done == len(todo):
+                print(f"  [{n_done}/{len(todo)}] elapsed={time.time()-t0:.1f}s codas_found={tot_c}", flush=True)
+    f_log.close()
+    f_cod.close()
+
+
 def build_roster(coda_paths: list[pathlib.Path], out_roster: pathlib.Path) -> None:
     """Cluster qualifying Stage-A codas into independent encounters (>= 6 h apart within ocean)
     and select ONE deterministic anchor coda per encounter (strictly blind to Stage-B!).
@@ -1534,6 +1646,11 @@ def main():
     p_a3.add_argument("--out", type=pathlib.Path, required=True)
     p_a3.add_argument("--workers", type=int, default=10)
 
+    p_af = sub.add_parser("stage-a-fullfiles", help="Run blind Stage-A full-file 300s-block coda scan")
+    p_af.add_argument("--files", type=pathlib.Path, required=True)
+    p_af.add_argument("--out", type=pathlib.Path, required=True)
+    p_af.add_argument("--workers", type=int, default=10)
+
     p_r = sub.add_parser("build-roster", help="Build blind encounter roster from Stage-A codas")
     p_r.add_argument("--codas", type=pathlib.Path, nargs="+", required=True)
     p_r.add_argument("--out", type=pathlib.Path, required=True)
@@ -1552,6 +1669,8 @@ def main():
         run_stage_a(args.schedule, args.out, args.tier, args.workers)
     elif args.cmd == "stage-a-tier3":
         run_stage_a_tier3(args.candidates, args.catalog, args.out, args.workers)
+    elif args.cmd == "stage-a-fullfiles":
+        run_stage_a_fullfiles(args.files, args.out, args.workers)
     elif args.cmd == "build-roster":
         build_roster(args.codas, args.out)
     elif args.cmd == "stage-b":
